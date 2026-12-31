@@ -17,6 +17,12 @@
     .\Verify-Sha256.ps1 -PairFile1 "D:\a.7z" -PairFile2 "D:\SHA256SUMS"  # 成对拖入（顺序不限）
 .EXAMPLE
     .\Verify-Sha256.ps1 "D:\a.7z" -Strict   # 严格模式：计算期间禁止写入，被占用即报错
+.EXAMPLE
+    .\Verify-Sha256.ps1 -InputFiles "D:\a.7z|D:\b.bin|D:\SHA256SUMS"  # 多目标 + 一清单成组核对
+.EXAMPLE
+    .\Verify-Sha256.ps1 "D:\a.7z" -CopyHash   # 计算后复制 SHA256 到剪贴板（默认关）
+.EXAMPLE
+    .\Verify-Sha256.ps1 -GenerateChecksum -SearchDir "D:\dl" -Recurse  # 生成 SHA256SUMS
 .NOTES
     退出码：0 匹配（或交互时主动退出）；1 不匹配；2 异常、文件缺失或清单有未解析/跳过记录；
             3 仅计算、未核对。批量时优先级 1 > 2 > 3 > 0。
@@ -39,7 +45,13 @@ param (
     [switch]$AsTarget,
     [switch]$AsChecksum,
     [string]$PairFile1,
-    [string]$PairFile2
+    [string]$PairFile2,
+    [string]$InputFiles,
+    [switch]$CopyHash,
+    [switch]$GenerateChecksum,
+    [string]$OutputFile,
+    [switch]$Recurse,
+    [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
@@ -361,12 +373,12 @@ function Get-EntryTier($Entry, [string]$FilePath, [string]$BaseDir) {
 }
 
 # 从清单中挑出目标文件的记录：先按匹配等级，再取最强算法；同级同强度冲突则报错。
-function Select-Entry([object[]]$Entries, [string]$FilePath, [string]$BaseDir) {
+function Select-Entry([object[]]$Entries, [string]$FilePath, [string]$BaseDir, [switch]$NoUniqueFallback) {
     $scored = @($Entries | ForEach-Object {
         [pscustomobject]@{ Entry = $_; Tier = (Get-EntryTier $_ $FilePath $BaseDir) }
     })
     $hit = @($scored | Where-Object { $_.Tier -lt 99 })
-    if ($hit.Count -eq 0 -and $Entries.Count -eq 1) {
+    if ($hit.Count -eq 0 -and $Entries.Count -eq 1 -and -not $NoUniqueFallback) {
         Write-Warning "清单文件名与目标不一致，按唯一记录比对"
         $hit = $scored
     }
@@ -561,13 +573,17 @@ function Invoke-SingleTarget([string]$FilePath, [string]$ExpectedValue, [string]
 
     if (-not $expected) {
         Write-Host "`n状态: 仅计算，未核对" -ForegroundColor Yellow
+        Copy-HashToClipboard $FilePath $cache
         return 3
     }
-    if (Test-OneFile $FilePath $expected $cache) { return 0 } else { return 1 }
+    $matched = Test-OneFile $FilePath $expected $cache
+    Copy-HashToClipboard $FilePath $cache
+    if ($matched) { return 0 } else { return 1 }
 }
 
 # 按清单批量核对，返回退出码。
 function Invoke-ChecksumBatch([string]$ChecksumPath) {
+    if ($CopyHash) { Write-Warning "批量模式不复制剪贴板（-CopyHash 仅用于单文件）" }
     $ChecksumPath = Get-FullFilePath $ChecksumPath
     $parsed = Read-ChecksumFile $ChecksumPath
     if ($parsed.Entries.Count -eq 0) { throw "清单中未识别到任何哈希记录: $ChecksumPath" }
@@ -616,6 +632,103 @@ function Invoke-ChecksumBatch([string]$ChecksumPath) {
     return 0
 }
 
+# -CopyHash 时把单文件实际 SHA256 复制到剪贴板（默认关，避免覆盖用户剪贴板）。
+# 复制失败只警告，不改变校验退出码；批量/成组多文件不复制。
+function Copy-HashToClipboard([string]$FilePath, [hashtable]$Cache) {
+    if (-not $CopyHash) { return }
+    try {
+        if (-not $Cache.ContainsKey('SHA256')) {
+            $Cache['SHA256'] = (Get-Digests $FilePath @('SHA256'))['SHA256']
+        }
+        Set-Clipboard -Value $Cache['SHA256']
+        Write-Host "SHA256 已复制到剪贴板: $($Cache['SHA256'])"
+    }
+    catch { Write-Warning "复制 SHA256 到剪贴板失败: $($_.Exception.Message)" }
+}
+
+# 多目标 + 一清单成组核对：每个目标必须在清单中有对应记录，
+# 不使用单条记录唯一回退（否则多个目标会误比同一哈希）。
+function Invoke-GroupTargets([string]$ListPath, [string[]]$Targets) {
+    $parsed = Read-ChecksumFile $ListPath
+    if ($parsed.Entries.Count -eq 0) { throw "清单中未识别到任何哈希记录: $ListPath" }
+    Write-ChecksumWarnings $parsed
+    $baseDir = Split-Path -Parent $ListPath
+    $aggregate = 0
+    if ($parsed.Unparsed.Count -gt 0) { $aggregate = Merge-ExitCode $aggregate 2 }
+    foreach ($target in $Targets) {
+        try {
+            $expected = Select-Entry $parsed.Entries $target $baseDir -NoUniqueFallback
+        }
+        catch {
+            Write-Warning $_.Exception.Message
+            $aggregate = Merge-ExitCode $aggregate 2
+            continue
+        }
+        $cache = @{}
+        if (Test-OneFile $target $expected $cache) { $code = 0 } else { $code = 1 }
+        $aggregate = Merge-ExitCode $aggregate $code
+    }
+    Write-Host "`n成组核对汇总: 目标 $($Targets.Count) 个 | 清单 $ListPath | 退出码 $aggregate"
+    return $aggregate
+}
+
+# 为目录生成校验清单（默认 SHA256SUMS，GNU 格式，UTF-8 无 BOM，LF）。
+# 先全部算完再经临时文件落盘：失败时不产生半成品、不动已有清单。
+function Invoke-GenerateChecksum([string]$Dir) {
+    $algo = 'SHA256'
+    if ($script:AlgorithmExplicit) {
+        if ($Algorithm.Count -ne 1) { throw "生成清单时 -Algorithm 只能指定一种算法" }
+        $algo = $Algorithm[0]
+    }
+    $output = $OutputFile
+    if ($output) {
+        $output = [System.IO.Path]::GetFullPath((Expand-PathText $output))
+    }
+    else {
+        $output = Join-Path $Dir ($algo + 'SUMS')
+    }
+    if ((Test-Path -LiteralPath $output -PathType Leaf) -and -not $Force) {
+        throw "输出清单已存在，如需覆盖请加 -Force: $output"
+    }
+    $outputDir = Split-Path -Parent $output
+    if (-not (Test-Path -LiteralPath $outputDir -PathType Container)) {
+        throw "输出目录不存在: $outputDir"
+    }
+    $files = @(Get-ChildItem -LiteralPath $Dir -File -Recurse:$Recurse -ErrorAction Stop |
+        Where-Object { $_.FullName -ne $output } |
+        Sort-Object FullName)
+    if ($files.Count -eq 0) { throw "目录中没有可生成清单的文件: $Dir" }
+
+    $lines = @()
+    foreach ($file in $files) {
+        $relative = $file.FullName.Substring($Dir.Length).TrimStart('\', '/') -replace '\\', '/'
+        Write-Host "正在计算 ${algo}: $relative"
+        $digest = (Get-Digests $file.FullName @($algo))[$algo]
+        $lines += ('{0}  {1}' -f $digest.ToLower(), $relative)
+    }
+
+    $temp = Join-Path $outputDir ('.verify-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [System.IO.File]::WriteAllText($temp, (($lines -join "`n") + "`n"),
+            (New-Object System.Text.UTF8Encoding($false)))
+        if (Test-Path -LiteralPath $output -PathType Leaf) {
+            $backup = Join-Path $outputDir ('.verify-' + [guid]::NewGuid().ToString('N') + '.bak')
+            try { [System.IO.File]::Replace($temp, $output, $backup) }
+            finally {
+                if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force }
+            }
+        }
+        else {
+            [System.IO.File]::Move($temp, $output)
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
+    }
+    Write-Host "`n已生成清单: $output（$algo，$($files.Count) 个文件$(if ($Recurse) { '，含子目录' })）"
+    return 0
+}
+
 # ---------- 主流程 ----------
 try {
     if ($AsTarget -and $AsChecksum) { throw "-AsTarget 与 -AsChecksum 不可同时使用" }
@@ -624,6 +737,65 @@ try {
         $expandedDir = Expand-PathText $SearchDir
         if (-not (Test-Path -LiteralPath $expandedDir -PathType Container)) { throw "目录不存在: $SearchDir" }
         $SearchDir = (Get-Item -LiteralPath $expandedDir -Force).FullName
+    }
+
+    # 生成清单模式
+    if ($GenerateChecksum) {
+        if ($PairFile1 -or $PairFile2 -or $InputFiles -or $ExpectedSha256 -or $ChecksumFile -or
+            $AsTarget -or $AsChecksum -or $CopyHash) {
+            throw "生成模式不可与成对/成组/核对参数或 -CopyHash 同时使用"
+        }
+        $genDir = $SearchDir
+        if (-not $genDir -and $TargetFile) {
+            $expandedTarget = Expand-PathText $TargetFile
+            if (-not (Test-Path -LiteralPath $expandedTarget -PathType Container)) {
+                throw "生成模式需要目录（-SearchDir 或位置参数给目录）: $TargetFile"
+            }
+            $genDir = (Get-Item -LiteralPath $expandedTarget -Force).FullName
+        }
+        if (-not $genDir) { $genDir = (Get-Location).Path }
+        $code = Invoke-GenerateChecksum $genDir
+        exit $code
+    }
+    if ($OutputFile -or $Recurse -or $Force) {
+        throw "-OutputFile/-Recurse/-Force 仅用于生成模式（-GenerateChecksum）"
+    }
+
+    # 成组拖入：三个及以上文件（Verify.cmd 以 | 连接传入，Windows 文件名不含 |）。
+    if ($InputFiles) {
+        if ($TargetFile -or $ExpectedSha256 -or $ChecksumFile -or $PairFile1 -or $PairFile2 -or
+            $AsTarget -or $AsChecksum) {
+            throw "成组模式不可与 -TargetFile/-ExpectedSha256/-ChecksumFile/成对参数同时使用"
+        }
+        $groupFiles = @($InputFiles -split '\|' | Where-Object { $_ } |
+            ForEach-Object { Get-FullFilePath $_ } | Select-Object -Unique)
+        if ($groupFiles.Count -lt 2) { throw "成组模式至少需要两个文件" }
+        $candidates = @()
+        foreach ($file in $groupFiles) {
+            $matches = 0
+            foreach ($other in $groupFiles) {
+                if ($other -ne $file -and (Test-ListMatchesTarget $file $other)) { $matches++ }
+            }
+            if ((Test-IsChecksumFile $file) -or $matches -gt 0) { $candidates += $file }
+        }
+        if ($candidates.Count -eq 1) {
+            $list = $candidates[0]
+            $targets = @($groupFiles | Where-Object { $_ -ne $list })
+            Write-Host "识别为成组核对：$($targets.Count) 个目标 + 清单 $list"
+            if ($CopyHash) { Write-Warning "成组模式不复制剪贴板（-CopyHash 仅用于单文件）" }
+            $code = Invoke-GroupTargets $list $targets
+            exit $code
+        }
+        if ($candidates.Count -gt 1) {
+            Write-Host "检测到多个清单，按独立文件处理"
+        }
+        $aggregate = 0
+        foreach ($file in $groupFiles) {
+            if (Test-IsChecksumFile $file) { $code = Invoke-ChecksumBatch $file }
+            else { $code = Invoke-SingleTarget $file "" "" }
+            $aggregate = Merge-ExitCode $aggregate $code
+        }
+        exit $aggregate
     }
 
     # 成对拖入：Verify.cmd 恰好收到两个参数时走这里，顺序不限。
