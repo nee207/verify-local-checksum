@@ -19,6 +19,7 @@ Windows 本地文件哈希计算与校验工具：双击、拖拽、成对/成�
 | `Test-Verify.ps1` | 非交互回归自测（31 项，Windows 上 34 项） | 修订后先跑它，见「测试与回归」 |
 | `README.md` | 本文档 | 使用与修订参考 |
 | `2026-12-31-本地校验脚本优化说明.md` | 2026-12-31 优化的逐项记录 | 历史文档，不必随修订更新 |
+| `LICENSE` | MIT License | 允许按许可证条款使用、修改和分发 |
 
 部署：把 `Verify.cmd` 与 `Verify-Sha256.ps1` 放在同一目录即可，无安装、无依赖（系统自带 Windows PowerShell 5.1 即可运行，cmd 固定调用 `powershell`）。
 
