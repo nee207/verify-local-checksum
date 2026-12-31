@@ -1,6 +1,6 @@
 # Verify 本地文件校验工具
 
-Windows 本地文件哈希计算与校验工具：双击、拖拽、成对拖入、清单批量、命令行自动化五种入口，支持 MD5 / SHA1 / SHA256 / SHA384 / SHA512。
+Windows 本地文件哈希计算与校验工具：双击、拖拽、成对/成组拖入、清单批量与生成、命令行自动化，支持 MD5 / SHA1 / SHA256 / SHA384 / SHA512。
 
 设计目标：
 
@@ -16,7 +16,7 @@ Windows 本地文件哈希计算与校验工具：双击、拖拽、成对拖入
 |---|---|---|
 | `Verify.cmd` | 双击/拖拽入口，转发给 PowerShell 脚本 | ASCII + CRLF；必须与 ps1 同目录 |
 | `Verify-Sha256.ps1` | 全部逻辑：交互、识别、计算、核对 | UTF-8 with BOM + CRLF；兼容 Windows PowerShell 5.1 与 PowerShell 7 |
-| `Test-Verify.ps1` | 非交互回归自测（19 项，Windows 上 21 项） | 修订后先跑它，见「测试与回归」 |
+| `Test-Verify.ps1` | 非交互回归自测（31 项，Windows 上 34 项） | 修订后先跑它，见「测试与回归」 |
 | `README.md` | 本文档 | 使用与修订参考 |
 | `2026-12-31-本地校验脚本优化说明.md` | 2026-12-31 优化的逐项记录 | 历史文档，不必随修订更新 |
 
@@ -30,7 +30,8 @@ Windows 本地文件哈希计算与校验工具：双击、拖拽、成对拖入
 | 拖一个文件到 `Verify.cmd` 图标 | 同目录有匹配清单则提示回车核对；无清单则显示四种哈希再提示核对 |
 | 同时拖「目标文件 + 校验清单」到图标 | 成对识别，直接核对，不提问；顺序不限、可在不同目录 |
 | 拖一个校验清单到图标 | 按清单批量核对同目录文件 |
-| 同时拖三个及以上文件 | 逐个独立处理，退出码聚合 |
+| 同时拖多个目标 + 一清单（三个及以上） | 成组核对，顺序不限 |
+| 同时拖三个及以上但无单一清单 | 逐个独立处理，退出码聚合 |
 
 ## 交互流程细节
 
@@ -65,9 +66,12 @@ Verify.cmd "D:\a.7z" <64位哈希>          :: 目标 + 校验和
 Verify.cmd "D:\SHA256SUMS"              :: 批量核对
 Verify.cmd /NoPause "D:\a.7z" "D:\SHA256SUMS"   :: 不暂停，适合命令行/自动化
 Verify.cmd /Strict "D:\a.7z" "D:\SHA256SUMS"    :: 严格模式：计算期间禁止写入
+Verify.cmd /CopyHash "D:\a.7z"                   :: 计算后复制 SHA256 到剪贴板
+Verify.cmd /Generate "D:\dl"                     :: 为目录生成 SHA256SUMS
+Verify.cmd /Generate /Recurse /Force "D:\dl"     :: 含子目录，覆盖已有清单
 ```
 
-`/NoPause`、`/Strict` 可组合（顺序不限），也可以用环境变量 `VERIFY_NO_PAUSE=1`、`VERIFY_STRICT=1` 代替。注意：命令行只给目标文件时仍会提问；自动化请用 ps1 的 `-NoPrompt`，或确保成对/清单/哈希齐全不触发提问。
+选项 `/NoPause`、`/Strict`、`/CopyHash`、`/Generate`、`/Recurse`、`/Force` 须放在文件参数之前，支持的组合顺序不限。`/CopyHash` 仅用于单文件模式，不可与 `/Generate` 同用；`/Recurse`、`/Force` 仅用于 `/Generate`。`/NoPause`、`/Strict`、`/CopyHash` 也可以用环境变量 `VERIFY_NO_PAUSE=1`、`VERIFY_STRICT=1`、`VERIFY_COPY_HASH=1` 代替。注意：命令行只给目标文件时仍会提问；自动化请用 ps1 的 `-NoPrompt`，或确保成对/清单/哈希齐全不触发提问。
 
 ### Verify-Sha256.ps1
 
@@ -79,6 +83,9 @@ Verify.cmd /Strict "D:\a.7z" "D:\SHA256SUMS"    :: 严格模式：计算期间�
 .\Verify-Sha256.ps1 -TargetFile "D:\a.7z" -ChecksumFile "D:\SHA256SUMS"
 .\Verify-Sha256.ps1 -TargetFile "D:\a.7z" -NoPrompt        # 自动找清单，不提问
 .\Verify-Sha256.ps1 -ChecksumFile "D:\SHA256SUMS"          # 批量
+.\Verify-Sha256.ps1 -InputFiles "D:\a.7z|D:\b.bin|D:\SHA256SUMS"  # 成组
+.\Verify-Sha256.ps1 "D:\a.7z" -CopyHash                    # 复制 SHA256 到剪贴板
+.\Verify-Sha256.ps1 -GenerateChecksum -SearchDir "D:\dl" -Recurse -Force
 .\Verify-Sha256.ps1 -PairFile1 "D:\a.7z" -PairFile2 "D:\SHA256SUMS"   # 成对
 Get-Help .\Verify-Sha256.ps1 -Examples                     # 内置帮助
 ```
@@ -97,10 +104,16 @@ Get-Help .\Verify-Sha256.ps1 -Examples                     # 内置帮助
 | `-AsTarget` | switch | 强制按目标文件处理，不识别为清单 |
 | `-AsChecksum` | switch | 强制按清单批量处理 |
 | `-PairFile1` / `-PairFile2` | string | 成对模式，须同时提供；不可与 `-TargetFile` 等参数混用 |
+| `-InputFiles` | string | 成组模式，文件路径以 `|` 连接（Windows 文件名不含 `|`）；cmd 拖入 3+ 文件时自动组装 |
+| `-CopyHash` | switch | 单文件计算/核对后复制实际 SHA256 到剪贴板；**默认关**，批量/成组不复制 |
+| `-GenerateChecksum` | switch | 生成清单模式；目录由 `-SearchDir` 或位置参数给出，缺省当前目录 |
+| `-OutputFile` | string | 生成清单的输出路径，默认 `<目录>\SHA256SUMS`；仅生成模式 |
+| `-Recurse` | switch | 生成时含子目录（记录相对路径）；仅生成模式 |
+| `-Force` | switch | 生成时覆盖已有输出清单；仅生成模式 |
 
 路径输入支持成对引号、`~`、环境变量（如 `%USERPROFILE%\file`）；含方括号等通配符字符的路径按字面处理。
 
-## 成对判定规则
+## 成对与成组判定规则
 
 恰好两个参数时判定，顺序不限：
 
@@ -113,6 +126,31 @@ Get-Help .\Verify-Sha256.ps1 -Examples                     # 内置帮助
 | 两个目标 / 两个清单 | 各自独立处理，退出码聚合 |
 | 两个清单互含对方记录 | 方向无法判定，警告后独立处理 |
 | 两参数指向同一文件 / 都是哈希 | 报错，退出码 2 |
+
+三个及以上文件拖入走成组判定：恰好识别出一份清单（可识别为清单，或含其他文件的记录）时，其余文件全部作为目标成组核对，顺序不限、清单与目标可在不同目录；每个目标必须在清单中有对应记录，**不使用单条记录唯一回退**（避免多个目标误比同一哈希），无记录的目标计退出码 2，其余目标照常核对。识别出零份或多份清单时逐个独立处理、退出码聚合。成对入口为 `-PairFile1` / `-PairFile2`，成组入口为 `-InputFiles`，均不可与 `-TargetFile` 等参数混用。
+
+## 复制到剪贴板
+
+默认**不复制**，避免覆盖剪贴板内容。加 `-CopyHash`（cmd 入口 `/CopyHash`，或 `VERIFY_COPY_HASH=1`）后，单文件计算/核对完成时把实际 SHA256 复制到剪贴板（不匹配时复制实际值，便于贴出比对）；若本次未算 SHA256 会补算一次。复制失败只警告，不改变退出码。批量与成组多文件不复制并给出警告。
+
+## 生成校验清单
+
+```bat
+Verify.cmd /Generate "D:\dl"
+Verify.cmd /Generate /Recurse /Force "D:\dl" "D:\dl\checksums.txt"
+```
+
+```powershell
+.\Verify-Sha256.ps1 -GenerateChecksum -SearchDir "D:\dl"
+.\Verify-Sha256.ps1 -GenerateChecksum "D:\dl" -Recurse -Force
+.\Verify-Sha256.ps1 -GenerateChecksum -SearchDir "D:\dl" -Algorithm SHA512   # 生成 SHA512SUMS
+```
+
+- 默认生成 `<目录>\SHA256SUMS`，GNU 格式（小写哈希 + 两个空格 + 相对路径），UTF-8 无 BOM、LF，与 `sha256sum` 兼容；本工具可直接拖入批量核对。
+- 默认只含目录顶层文件，`-Recurse` 含子目录（记录相对路径，`/` 分隔）；隐藏/系统文件不含；输出清单自身自动排除。
+- 输出已存在时拒绝覆盖，加 `-Force` 才覆盖；先全部算完再经临时文件落盘，失败不产生半成品、不动已有清单。
+- `-Algorithm` 指定单一算法时生成对应 `<算法>SUMS`；指定多种算法报错。`-Strict` 同样生效。
+- 目录为空或不存在、输出目录不存在时报错，退出码 2。
 
 ## 清单格式与编码
 
@@ -210,8 +248,8 @@ if ($LASTEXITCODE -ne 0) { throw "校验未通过，退出码 $LASTEXITCODE" }
 
 1. 解析 `/NoPause`、`/Strict`（或对应环境变量），检查 ps1 同目录存在。
 2. 无参数：直接启动 ps1 全交互。
-3. 恰好两个参数：以 `-PairFile1/-PairFile2` 交 ps1 判定成对。
-4. 其他数量：逐个以位置参数调用 ps1。
+3. 恰好两个参数：以 `-PairFile1/-PairFile2` 交 ps1 判定成对；三个及以上：以 `|` 连接后以 `-InputFiles` 交 ps1 判定成组。
+4. `/Generate` 时交 ps1 生成模式（目录 + 可选输出路径）。
 5. `:merge` 子程序聚合退出码；未设 `/NoPause` 时 `pause` 保留窗口。
 
 注意：cmd 中 `shift` 不改变 `%*`，因此成对参数用 `%~1`/`%~2` 显式传递，不要改回 `%*` 拼接；`DisableDelayedExpansion` 是为保护路径中的 `!`，不要开启延迟展开。
@@ -227,7 +265,8 @@ if ($LASTEXITCODE -ne 0) { throw "校验未通过，退出码 $LASTEXITCODE" }
 | 清单识别 | `Test-IsChecksumFile`、`Write-ChecksumWarnings` | 自动识别判定、PGP/未解析警告 |
 | 哈希计算 | `Get-Digests`、`Show-Digests`、`Test-OneFile` | 单次读取多算法、文件变化尽力检测、单文件判定 |
 | 记录匹配 | `Get-EntryTier`、`Select-Entry`、`Find-ExpectedHash`、`Resolve-Expected` | 三级匹配、自动查找、用户输入解析 |
-| 成对与聚合 | `Test-ListMatchesTarget`、`Merge-ExitCode` | 成对方向判定、退出码聚合 |
+| 成对/成组与聚合 | `Test-ListMatchesTarget`、`Invoke-GroupTargets`、`Merge-ExitCode` | 成对方向判定、多目标成组核对、退出码聚合 |
+| 剪贴板与生成 | `Copy-HashToClipboard`、`Invoke-GenerateChecksum` | 可选复制 SHA256、目录清单生成（临时文件落盘） |
 | 流程 | `Invoke-SingleTarget`、`Invoke-ChecksumBatch`、主流程 | 单文件/批量返回退出码（不直接 `exit`），主流程负责参数校验、成对分发与最终 `exit` |
 
 数据流：参数 → 主流程分发（成对 / 单文件 / 批量）→ 清单解析为 `Entries + Unparsed + IsPgpSigned` → 匹配选记录 → `Get-Digests` 计算 → `Test-OneFile` 判定 → 退出码聚合返回。
@@ -244,7 +283,8 @@ if ($LASTEXITCODE -ne 0) { throw "校验未通过，退出码 $LASTEXITCODE" }
 8. **PGP 警告保留**：未实现验签前，签名清单必须警告未验证。
 9. **基于附件/现行版修订**：改动以当前交付版为基线，交付时列明改动处；不要用旧版覆盖新版逻辑。
 10. **并发写入口径**：默认 `FileShare.ReadWrite` + 长度/时间比对是尽力检测，存在等长覆盖等盲区，不得表述为强保证；`-Strict` 的 `FileShare.Read` 禁止写入是唯一强保证路径，改动其语义须同步 README、帮助文本与自测锁定用例。
-11. 修订后跑 `Test-Verify.ps1` 全绿，并按下方清单做 Windows 实机抽测，再更新本文档与变更记录。
+11. **成组不用唯一回退、生成不覆盖、复制默认关**：成组每个目标必须有对应记录；生成清单无 `-Force` 不覆盖且失败不留半成品；`-CopyHash` 默认关，改默认前须确认剪贴板覆盖预期。
+12. 修订后跑 `Test-Verify.ps1` 全绿，并按下方清单做 Windows 实机抽测，再更新本文档与变更记录。
 
 ## 测试与回归
 
@@ -256,7 +296,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Test-Verify.ps1
 .\Test-Verify.ps1 -KeepTemp
 ```
 
-19 项非交互用例（Windows 上另加 2 项锁定用例，共 21 项），覆盖：直接/前缀哈希、前缀长度不一致、不匹配、仅计算、第二参数清单路径、批量、未解析行、标题清单、反序格式、`-AsTarget`、GBK 中文文件名、成对（两种顺序/目标+哈希/改名唯一记录/两个目标/同文件拒绝）、严格模式匹配与被写入进程占用时报错。全部通过退出码 0，有失败退出码 1 并打印该用例输出。
+31 项非交互断言（Windows 上另加 2 项锁定用例与 1 项剪贴板内容断言，共 34 项），覆盖：直接/前缀哈希、前缀长度不一致、不匹配、仅计算、第二参数清单路径、批量、未解析行、标题清单、反序格式、`-AsTarget`、GBK 中文文件名、成对（两种顺序/目标+哈希/改名唯一记录/两个目标/同文件拒绝）、严格模式、成组（两种顺序/一目标不匹配/目标无记录且禁止唯一回退）、复制剪贴板退出码、生成清单（生成后批量核对/拒绝覆盖/拒绝与复制剪贴板冲突/递归覆盖并断言子目录条目）。全部通过退出码 0，有失败退出码 1 并打印该用例输出。
 
 新增功能时同步往 `Test-Verify.ps1` 加用例（用 `Invoke-Case` 断言退出码；用例必须非交互，单文件类加 `-NoPrompt`）。
 
@@ -269,6 +309,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Test-Verify.ps1
 - [ ] 多文件（3+）同时拖入，窗口保留、结果齐全
 - [ ] 路径含空格、中文、`&` 的文件各一例（`&` 无空格时双击后拖进窗口）
 - [ ] `Verify.cmd /Strict` 对正在下载/被占用文件报错、对普通文件正常核对
+- [ ] 多目标 + 一清单一起拖到图标成组核对；`/CopyHash` 后粘贴为 SHA256
+- [ ] `Verify.cmd /Generate` 生成清单后拖入批量核对
 
 ### 历史验证记录
 
@@ -283,9 +325,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Test-Verify.ps1
 | 2026-12-31 | 新增 README 与 `Test-Verify.ps1` 回归自测（18 项） |
 | 2026-12-31 | 并发写入检测明确限定为尽力检测（等长覆盖且时间戳未变可能漏检）；比对项增加创建时间 |
 | 2026-12-31 | 新增严格模式 `-Strict` / `/Strict`：`FileShare.Read` 禁止写入，被占用即报错；自测增至 19 项（Windows 21 项） |
+| 2026-12-31 | 实现后续候选三项：多目标+一清单成组核对、`-CopyHash` 复制 SHA256（默认关）、生成清单模式（`/Generate`，拒绝覆盖/递归/临时文件落盘）；自测增至 29 项（Windows 32 项） |
+| 2026-12-31 | 明确 `/Generate` 与 `/CopyHash` 不兼容、`/Recurse` 和 `/Force` 仅用于生成，并让 CMD 入口拒绝或传递这些参数冲突；补强成组唯一回退和递归清单断言，自测增至 31 项（Windows 34 项） |
 
-## 后续候选（未实现，需先决策）
+## 后续候选
 
-- 三个及以上文件中的「多目标 + 一清单」成组核对（现逐个独立处理）。
-- 计算后复制 SHA256 到剪贴板（会覆盖剪贴板内容，需确认默认行为）。
-- 生成校验清单模式（为目录批量生成 `SHA256SUMS`）。
+暂无。原三项候选（成组核对、复制剪贴板、生成清单）已于 2026-12-31 实现，剪贴板默认行为定为默认关、`-CopyHash` 开启。

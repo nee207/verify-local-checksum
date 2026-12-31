@@ -113,6 +113,44 @@ try {
         Write-Host 'SKIP strict locked cases (Windows sharing semantics only)'
     }
 
+    # 成组核对：多目标 + 一清单
+    $b = Write-TestFile 'dl/b.bin' 'second file'
+    $hashB = (Get-FileHash -LiteralPath $b -Algorithm SHA256).Hash
+    $groupList = Write-TestFile 'sums/group.txt' "$hashA  a.7z`n$hashB  b.bin`n"
+    Invoke-Case 'group two targets + list' 0 @('-InputFiles', "$a|$b|$groupList")
+    Invoke-Case 'group list first' 0 @('-InputFiles', "$groupList|$a|$b")
+    $badGroup = Write-TestFile 'sums/group-bad.txt' "$hashA  a.7z`n$('0' * 64)  b.bin`n"
+    Invoke-Case 'group one mismatch' 1 @('-InputFiles', "$a|$b|$badGroup")
+    $singleGroupList = Write-TestFile 'sums/group-single.txt' "$hashA  a.7z`n"
+    Invoke-Case 'group target without record avoids unique fallback' 2 @('-InputFiles', "$a|$c|$singleGroupList")
+
+    # 复制剪贴板（默认关，-CopyHash 开；失败不改退出码）
+    Invoke-Case 'copy hash exit ok' 0 @($a, $hashA, '-CopyHash')
+    if ($env:OS -eq 'Windows_NT') {
+        if ((Get-Clipboard) -eq $hashA) { $script:pass++; Write-Host 'PASS clipboard content' }
+        else { $script:fail++; Write-Host 'FAIL clipboard content' -ForegroundColor Red }
+    }
+
+    # 生成清单
+    $gen1 = Write-TestFile 'gen/one.bin' 'one'
+    $gen2 = Write-TestFile 'gen/sub/two.bin' 'two'
+    $genDir = Join-Path $root 'gen'
+    Invoke-Case 'generate SHA256SUMS' 0 @('-GenerateChecksum', '-SearchDir', $genDir)
+    $genList = Join-Path $genDir 'SHA256SUMS'
+    Invoke-Case 'verify generated list' 0 @($genList)
+    Invoke-Case 'generate refuses overwrite' 2 @('-GenerateChecksum', '-SearchDir', $genDir)
+    Invoke-Case 'generate rejects CopyHash' 2 @('-GenerateChecksum', '-SearchDir', $genDir, '-CopyHash')
+    Invoke-Case 'generate recurse force' 0 @('-GenerateChecksum', '-SearchDir', $genDir, '-Recurse', '-Force')
+    if (Select-String -LiteralPath $genList -Pattern '  sub/two\.bin$') {
+        $script:pass++
+        Write-Host 'PASS recursive entry included'
+    }
+    else {
+        $script:fail++
+        Write-Host 'FAIL recursive entry missing' -ForegroundColor Red
+    }
+    Invoke-Case 'verify recursive generated list' 0 @($genList)
+
     Write-Host "`n汇总: 通过 $script:pass | 失败 $script:fail"
     if ($script:fail -gt 0) { exit 1 }
     exit 0
